@@ -20,7 +20,8 @@ _CACHE = {}
 STRATEGIES = ("round-robin", "weighted-round-robin", "credit-weighted-round-robin", "fill-first")
 _SELECTOR_STATE = {}
 DEFAULT_POLICY = {"strategy": "round-robin", "session_affinity": True,
-                  "request_retry": 0, "max_retry_accounts": 0}
+                  "request_retry": 0, "max_retry_accounts": 0,
+                  "unknown_credit_weight": 1}
 
 
 def _strings(value, field):
@@ -89,8 +90,9 @@ def normalize_policy(value):
     if not isinstance(affinity, bool):
         raise ValueError("session_affinity must be boolean")
     result = {"strategy": strategy, "session_affinity": affinity}
-    for name, maximum in (("request_retry", 3), ("max_retry_accounts", 256)):
-        v = value.get(name, 0)
+    for name, maximum in (("request_retry", 3), ("max_retry_accounts", 256),
+                          ("unknown_credit_weight", 1000000)):
+        v = value.get(name, 1 if name == "unknown_credit_weight" else 0)
         if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= maximum:
             raise ValueError(name + " is outside supported range")
         result[name] = v
@@ -261,30 +263,32 @@ def _ready(account, model):
     return bool(account and account.enabled and account.access_token and account.ready(model=model))
 
 
-def _credit_weight(account):
-    """Use the cached effective balance; unknown and unlimited pools stay eligible."""
+def _credit_weight(account, unknown_weight=1):
+    """Return cached effective balance and its weight, or the configured unknown weight."""
     credits = getattr(account, "credits", None)
     if not isinstance(credits, dict):
-        return None, 1
+        return None, unknown_weight
     shared = credits.get("shared")
     if isinstance(shared, dict) and shared.get("unlimited"):
-        return None, 1
+        return None, unknown_weight
     remaining = effective_remain(credits)
     try:
         value = float(remaining)
         if not math.isfinite(value):
-            return None, 1
+            return None, unknown_weight
         value = max(0, int(value))
     except (TypeError, ValueError, OverflowError):
-        return None, 1
+        return None, unknown_weight
     return value, value
 
 
-def _weights(tier, accounts, strategy):
+def _weights(tier, accounts, strategy, unknown_credit_weight=1):
+    weights = {account.uid: (tier or {}).get("weights", {}).get(account.uid, 1)
+               for account in accounts}
     if strategy == "credit-weighted-round-robin":
-        return {account.uid: _credit_weight(account)[1] for account in accounts}
-    return {account.uid: (tier or {}).get("weights", {}).get(account.uid, 1)
-            for account in accounts}
+        return {account.uid: weight * _credit_weight(account, unknown_credit_weight)[1]
+                for account, weight in ((a, weights[a.uid]) for a in accounts)}
+    return weights
 
 
 def candidates(pool, decision, realm, model, exclude=None):
@@ -295,9 +299,10 @@ def candidates(pool, decision, realm, model, exclude=None):
     tiers = decision.get("tiers") or []
     if not tiers:
         return list(ready.values()), None
+    unknown_weight = (decision.get("policy") or DEFAULT_POLICY).get("unknown_credit_weight", 1)
     for tier in tiers:
         rows = [ready[uid] for uid in tier["accounts"] if uid in ready]
-        weights = _weights(tier, rows, decision["strategy"])
+        weights = _weights(tier, rows, decision["strategy"], unknown_weight)
         rows = [account for account in rows if weights[account.uid] > 0] \
             if decision["strategy"] in ("weighted-round-robin", "credit-weighted-round-robin") else rows
         if rows:
@@ -315,8 +320,9 @@ def pick(pool, decision, realm, model, session_key=None, exclude=None):
         bound = pool.get(uid) if uid else None
         weight_ok = not tiers or decision["strategy"] not in (
             "weighted-round-robin", "credit-weighted-round-robin") or any(
-            uid in t["accounts"] and _weights(t, [bound], decision["strategy"]).get(uid, 0) > 0
-            for t in tiers)
+            uid in t["accounts"] and _weights(
+                t, [bound], decision["strategy"], policy.get("unknown_credit_weight", 1)
+            ).get(uid, 0) > 0 for t in tiers)
         if (bound and bound.realm == realm and uid not in excluded
                 and (allowed is None or uid in allowed) and weight_ok and _ready(bound, model)):
             return bound
@@ -331,9 +337,9 @@ def pick(pool, decision, realm, model, session_key=None, exclude=None):
     if strategy == "fill-first":
         chosen = rows[0]
     else:
-        weights = _weights(tier, rows, strategy)
+        weights = _weights(tier, rows, strategy, policy.get("unknown_credit_weight", 1))
         state_key = (decision.get("scope_id", ""), realm, model, (tier or {}).get("id", "all"), strategy,
-                     tuple((a.uid, weights[a.uid]) for a in rows))
+                     session_key if strategy == "weighted-round-robin" else None)
         with _LOCK:
             if len(_SELECTOR_STATE) >= 512 and state_key not in _SELECTOR_STATE:
                 _SELECTOR_STATE.pop(next(iter(_SELECTOR_STATE)))
@@ -371,8 +377,9 @@ def preview(directory, accounts, model, key=None, realm=None, config=None, fallb
                 continue
             allowed = (scope is None or uid in scope) and (not decision["realm"] or a.realm == decision["realm"])
             weight = tier.get("weights", {}).get(uid, 1)
-            remaining, credit_weight = _credit_weight(a)
-            effective_weight = credit_weight if decision["strategy"] == "credit-weighted-round-robin" else weight
+            unknown_weight = decision["policy"].get("unknown_credit_weight", 1)
+            remaining, credit_weight = _credit_weight(a, unknown_weight)
+            effective_weight = weight * credit_weight if decision["strategy"] == "credit-weighted-round-robin" else weight
             ready = allowed and _ready(a, model) and (
                 decision["strategy"] not in ("weighted-round-robin", "credit-weighted-round-robin")
                 or effective_weight > 0)

@@ -16,33 +16,46 @@ with tempfile.TemporaryDirectory() as directory:
  check('full policy and tiers atomic roundtrip',R.load_config(directory)==saved)
  check('board persisted as explicit scope',saved['board_enabled'] is True)
  d=R.resolve(directory,pool.accounts,'Qwen',explicit_realm='cn')
+ d['policy']=dict(d['policy'])
  check('tier membership excludes unassigned accounts',d['allowed_uids']=={'a','b','c'})
  counts=collections.Counter(R.pick(pool,d,'cn','Qwen').uid for _ in range(40))
  check('smooth weighted distribution 3:1',counts=={'a':30,'b':10},dict(counts))
  check('no leakage to lower tier while first available','c' not in counts)
  pool.get('a').credits={'remain':30,'remain_effective':30}
  pool.get('b').credits={'remain':0,'remain_effective':20,'shared':{'remain':20,'available':True}}
- credit_policy=dict(policy,strategy='credit-weighted-round-robin')
+ credit_policy=dict(policy,strategy='credit-weighted-round-robin',unknown_credit_weight=5)
  credit_config=R.save_config(directory,tiers=tiers,policy=credit_policy)
- check('credit-weighted policy persists',R.load_config(directory)['policy']['strategy']=='credit-weighted-round-robin')
+ check('credit-weighted policy and unknown default persist',
+       R.load_config(directory)['policy']==credit_policy)
  credit_route=R.resolve(directory,pool.accounts,'Qwen',explicit_realm='cn')
- credit_counts=collections.Counter(R.pick(pool,credit_route,'cn','Qwen').uid for _ in range(50))
- check('remaining effective credits drive distribution 3:2',credit_counts=={'a':30,'b':20},dict(credit_counts))
+ pool.affinity.unbind('window')
+ R._SELECTOR_STATE.clear()
+ credit_counts=collections.Counter(R.pick(pool,credit_route,'cn','Qwen').uid for _ in range(110))
+ check('fixed weight times effective credits drives distribution 9:2',credit_counts=={'a':90,'b':20},dict(credit_counts))
  credit_preview=R.preview(directory,pool.accounts,'Qwen',realm='cn')
- check('preview exposes dynamic credit weights and shares',
-       credit_preview['tiers'][0]['members'][0]['effective_weight']==30
-       and credit_preview['tiers'][0]['members'][1]['share']==40)
+ check('preview exposes combined credit weights and shares',
+       credit_preview['tiers'][0]['members'][0]['effective_weight']==90
+       and credit_preview['tiers'][0]['members'][1]['share']==20/110*100)
  pool.get('b').credits={'remain':0,'remain_effective':0,'shared':{'remain':0,'available':True}}
  check('zero credit account is skipped',all(R.pick(pool,credit_route,'cn','Qwen').uid=='a' for _ in range(4)))
  pool.get('a').credits={'remain':0,'remain_effective':0}
  check('all zero credits falls through to backup tier',R.pick(pool,credit_route,'cn','Qwen').uid=='c')
  pool.get('a').credits=None
- check('unknown credit remains eligible with neutral weight',R._credit_weight(pool.get('a'))==(None,1))
- check('unknown credit is not excluded',R.pick(pool,credit_route,'cn','Qwen').uid=='a')
+ check('unknown credit uses configured default weight',R._credit_weight(pool.get('a'),5)==(None,5))
+ check('unknown credit is multiplied by fixed weight',R._weights(tiers[0],[pool.get('a')],'credit-weighted-round-robin',5)=={'a':15})
+ pool.get('b').credits={'remain':0,'remain_effective':20,'shared':{'remain':20,'available':True}}
+ unknown_route=dict(credit_route,policy=dict(credit_policy,unknown_credit_weight=0))
+ check('zero unknown default pauses unknown credit account',R.pick(pool,unknown_route,'cn','Qwen').uid=='b')
  pool.get('a').credits={'remain':0,'shared':{'unlimited':True}}
- check('unlimited shared credit remains eligible',R._credit_weight(pool.get('a'))==(None,1))
+ check('unlimited shared credit uses configured default',R._credit_weight(pool.get('a'),5)==(None,5))
  pool.get('b').credits={'remain':'invalid'}
- check('malformed credit fails open with neutral weight',R._credit_weight(pool.get('b'))==(None,1))
+ check('malformed credit uses configured default',R._credit_weight(pool.get('b'),5)==(None,5))
+ zero_fixed_tiers=[dict(tiers[0],weights={'a':0,'b':1}),tiers[1]]
+ zero_fixed=R.resolve(directory,pool.accounts,'Qwen',explicit_realm='cn',config={
+     'rules':[],'tiers':R.normalize_tiers(zero_fixed_tiers),'policy':credit_policy,
+     'configured':True,'board_enabled':True})
+ check('zero fixed weight pauses account even with positive credit',R.pick(pool,zero_fixed,'cn','Qwen').uid=='b')
+ pool.get('b').credits={'remain':0,'remain_effective':20,'shared':{'remain':20,'available':True}}
  credit_affinity=R.resolve(directory,pool.accounts,'Qwen',explicit_realm='cn')
  credit_affinity['policy']['session_affinity']=True
  pool.affinity.bind('credit-window','b')
@@ -64,7 +77,7 @@ with tempfile.TemporaryDirectory() as directory:
  d['policy']['session_affinity']=True
  pool.affinity.bind('window','c')
  check('sticky session retains permitted fallback account',R.pick(pool,d,'cn','Qwen','window').uid=='c')
- d['policy']['session_affinity']=False
+ d['policy']=dict(d['policy'],session_affinity=False)
  check('affinity off ignores existing binding',R.pick(pool,d,'cn','Qwen','window').uid in {'a','b'})
  before=dict(R._SELECTOR_STATE)
  preview=R.preview(directory,pool.accounts,'Qwen',realm='cn')
@@ -80,7 +93,9 @@ with tempfile.TemporaryDirectory() as directory:
  zero=R.resolve(directory,pool.accounts,'Qwen',explicit_realm='cn',config=zero_cfg)
  check('weight zero tier falls through without divide-by-zero',R.pick(pool,zero,'cn','Qwen').uid=='c')
  saved_before_rejected_writes=R.load_config(directory)
- for invalid in [dict(policy,request_retry=4),dict(policy,session_affinity='false'),dict(policy,max_retry_accounts=-1)]:
+ for invalid in [dict(policy,request_retry=4),dict(policy,session_affinity='false'),dict(policy,max_retry_accounts=-1),
+                 dict(policy,unknown_credit_weight=-1),dict(policy,unknown_credit_weight=1000001),
+                 dict(policy,unknown_credit_weight=True)]:
   try:R.save_config(directory,policy=invalid)
   except ValueError:check('invalid policy rejected',True)
   else:check('invalid policy rejected',False)
