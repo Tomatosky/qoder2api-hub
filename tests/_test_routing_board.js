@@ -13,7 +13,9 @@ init();sandbox.rtStep('a',1);check('keyboard/menu step moves to next layer',stat
 init();sandbox.rtTierStep(1,-1);check('moving tier preserves all members',state()[0].accounts.join()==='c'&&state()[1].accounts.join()==='a,b');sandbox.rtRemoveMember('c');check('remove from board is not delete account',state().length===1&&sandbox.window.ACCOUNTS.some(a=>a.uid==='c'));
 check('native drag events and new-layer zones are wired',html.includes('ondragstart="rtDragStart')&&html.includes('ondrop="rtDrop')&&html.includes('rt-drop-zone'));
 check('responsive route CSS has no truncation artifacts',!html.includes('(line truncated')&&html.includes('grid-template-columns:minmax(0,1fr)!important'));
-check('global gateway policy fields available',['rtAffinity','rtRetry','rtMaxAccounts','weighted-round-robin','rt-strategies'].every(s=>html.includes(s)));
+check('global gateway policy fields available',['rtAffinity','rtRetry','rtMaxAccounts','weighted-round-robin','credit-weighted-round-robin','rt-strategies'].every(s=>html.includes(s)));
+check('credit-weighted policy has user-facing semantics',html.includes('按最近查询的有效剩余额度分配新请求')&&html.includes('未知或不限额按权重 1'));
+init();vm.runInContext("RT_POLICY.strategy='credit-weighted-round-robin';RT_PREVIEW={tiers:[{id:'one',members:[{uid:'a',remaining_credits:30,effective_weight:30,share:75}]}]}",sandbox);const creditCard=sandbox.rtMemberCard('a',state()[0],0);check('member preview displays live credit weight and share',creditCard.includes('剩余 30')&&creditCard.includes('动态权重 30')&&creditCard.includes('75%'));
 check('policy and tiers share atomic save',html.includes('tiers:RT_TIERS,policy:RT_POLICY,revision:RT_REVISION'));
 check('preview includes local unsaved draft',html.includes('draft:{rules:ADMIN_ROUTING_RULES,tiers:RT_TIERS,policy:RT_POLICY}'));
 console.log('\nSUMMARY: TOTAL '+(pass+fail)+' checks, '+pass+' passed, '+fail+' failed');process.exitCode=fail?1:0;

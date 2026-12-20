@@ -20,6 +20,38 @@ with tempfile.TemporaryDirectory() as directory:
  counts=collections.Counter(R.pick(pool,d,'cn','Qwen').uid for _ in range(40))
  check('smooth weighted distribution 3:1',counts=={'a':30,'b':10},dict(counts))
  check('no leakage to lower tier while first available','c' not in counts)
+ pool.get('a').credits={'remain':30,'remain_effective':30}
+ pool.get('b').credits={'remain':0,'remain_effective':20,'shared':{'remain':20,'available':True}}
+ credit_policy=dict(policy,strategy='credit-weighted-round-robin')
+ credit_config=R.save_config(directory,tiers=tiers,policy=credit_policy)
+ check('credit-weighted policy persists',R.load_config(directory)['policy']['strategy']=='credit-weighted-round-robin')
+ credit_route=R.resolve(directory,pool.accounts,'Qwen',explicit_realm='cn')
+ credit_counts=collections.Counter(R.pick(pool,credit_route,'cn','Qwen').uid for _ in range(50))
+ check('remaining effective credits drive distribution 3:2',credit_counts=={'a':30,'b':20},dict(credit_counts))
+ credit_preview=R.preview(directory,pool.accounts,'Qwen',realm='cn')
+ check('preview exposes dynamic credit weights and shares',
+       credit_preview['tiers'][0]['members'][0]['effective_weight']==30
+       and credit_preview['tiers'][0]['members'][1]['share']==40)
+ pool.get('b').credits={'remain':0,'remain_effective':0,'shared':{'remain':0,'available':True}}
+ check('zero credit account is skipped',all(R.pick(pool,credit_route,'cn','Qwen').uid=='a' for _ in range(4)))
+ pool.get('a').credits={'remain':0,'remain_effective':0}
+ check('all zero credits falls through to backup tier',R.pick(pool,credit_route,'cn','Qwen').uid=='c')
+ pool.get('a').credits=None
+ check('unknown credit remains eligible with neutral weight',R._credit_weight(pool.get('a'))==(None,1))
+ check('unknown credit is not excluded',R.pick(pool,credit_route,'cn','Qwen').uid=='a')
+ pool.get('a').credits={'remain':0,'shared':{'unlimited':True}}
+ check('unlimited shared credit remains eligible',R._credit_weight(pool.get('a'))==(None,1))
+ pool.get('b').credits={'remain':'invalid'}
+ check('malformed credit fails open with neutral weight',R._credit_weight(pool.get('b'))==(None,1))
+ credit_affinity=R.resolve(directory,pool.accounts,'Qwen',explicit_realm='cn')
+ credit_affinity['policy']['session_affinity']=True
+ pool.affinity.bind('credit-window','b')
+ pool.get('b').credits={'remain':0,'remain_effective':0}
+ check('zero credit does not retain sticky session',R.pick(pool,credit_affinity,'cn','Qwen','credit-window').uid!='b')
+ pool.get('b').credits={'remain':0,'remain_effective':20,'shared':{'remain':20,'available':True}}
+ pool.get('a').credits={'remain':30,'remain_effective':30}
+ R.save_config(directory,tiers=tiers,policy=policy)
+ pool.affinity.bind('credit-window','a')
  pool.get('a').cooldown_until=time.time()+600
  check('first tier healthy peer takes over',R.pick(pool,d,'cn','Qwen').uid=='b')
  pool.get('b').cooldown_until=time.time()+600
@@ -40,12 +72,14 @@ with tempfile.TemporaryDirectory() as directory:
  check('preview computes static weights',preview['tiers'][0]['members'][0]['share']==75 and preview['tiers'][0]['members'][1]['share']==25)
  check('preview does not mutate selector',R._SELECTOR_STATE==before)
  check('preview never leaks credential','FAKE' not in json.dumps(preview))
+ check('credit preview never leaks credential','FAKE' not in json.dumps(credit_preview))
  cfg={'rules':R.normalize_rules([{'id':'intl-rule','model':'*','realm':'intl'}]),'tiers':[],'policy':R.normalize_policy(None),'configured':True}
  rule_preview=R.preview(directory,pool.accounts,'Qwen',config=cfg,fallback_realm='cn')
  check('explicit rule realm precedes model fallback',rule_preview['realm']=='intl')
  zero_cfg={'rules':[],'tiers':R.normalize_tiers([dict(tiers[0],weights={'a':0,'b':0}),tiers[1]]),'policy':policy,'configured':True,'board_enabled':True}
  zero=R.resolve(directory,pool.accounts,'Qwen',explicit_realm='cn',config=zero_cfg)
  check('weight zero tier falls through without divide-by-zero',R.pick(pool,zero,'cn','Qwen').uid=='c')
+ saved_before_rejected_writes=R.load_config(directory)
  for invalid in [dict(policy,request_retry=4),dict(policy,session_affinity='false'),dict(policy,max_retry_accounts=-1)]:
   try:R.save_config(directory,policy=invalid)
   except ValueError:check('invalid policy rejected',True)
@@ -56,7 +90,7 @@ with tempfile.TemporaryDirectory() as directory:
  try:R.save_config(directory,policy=policy,expected_revision='stale')
  except ValueError:check('stale save rejected',True)
  else:check('stale save rejected',False)
- check('failed save preserves disk config',R.load_config(directory)==saved)
+ check('failed save preserves disk config',R.load_config(directory)==saved_before_rejected_writes)
  R.save_config(directory,tiers=[],policy=policy)
  check('explicit empty board blocks instead of all pool',R.resolve(directory,pool.accounts,'Qwen')['allowed_uids']==set())
  R.save_config(directory,tiers=tiers,policy=dict(policy,strategy='fill-first',session_affinity=False,max_retry_accounts=1,request_retry=1))
