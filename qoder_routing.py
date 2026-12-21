@@ -263,6 +263,22 @@ def _ready(account, model):
     return bool(account and account.enabled and account.access_token and account.ready(model=model))
 
 
+def _ledger_unknown(credits):
+    """True for a degenerate all-zero quota ledger that means unknown, not zero (#25)."""
+    if not isinstance(credits, dict):
+        return False
+    if effective_remain(credits) or credits.get("size"):
+        return False
+    if not credits.get("exceeded"):
+        return False
+    # Same sentinel as qoder_tasks.ledger_is_unknown: "never expires" means the
+    # upstream returned an empty degraded body, not real zero balance.
+    try:
+        return int(credits.get("expires_at") or 0) >= 253402214400
+    except (TypeError, ValueError):
+        return False
+
+
 def _credit_weight(account, unknown_weight=1):
     """Return cached effective balance and its weight, or the configured unknown weight."""
     credits = getattr(account, "credits", None)
@@ -270,6 +286,10 @@ def _credit_weight(account, unknown_weight=1):
         return None, unknown_weight
     shared = credits.get("shared")
     if isinstance(shared, dict) and shared.get("unlimited"):
+        return None, unknown_weight
+    if _ledger_unknown(credits):
+        # PR #188 follow-up: an unknown snapshot must not pause an account when
+        # unknown_credit_weight is positive (or keep it eligible when zero).
         return None, unknown_weight
     remaining = effective_remain(credits)
     try:
@@ -338,8 +358,19 @@ def pick(pool, decision, realm, model, session_key=None, exclude=None):
         chosen = rows[0]
     else:
         weights = _weights(tier, rows, strategy, policy.get("unknown_credit_weight", 1))
+        # Smooth weighted state must never be keyed by session_key: each new session
+        # would start from zero and always pick the heaviest account (regression
+        # caught after PR #188). Fixed weights keep their original key (a weight
+        # change resets the state); credit-weighted weights change with the balance
+        # snapshot, so only the candidate membership is part of its key.
+        if strategy == "weighted-round-robin":
+            state_tail = tuple((a.uid, weights[a.uid]) for a in rows)
+        elif strategy == "credit-weighted-round-robin":
+            state_tail = tuple(a.uid for a in rows)
+        else:
+            state_tail = None
         state_key = (decision.get("scope_id", ""), realm, model, (tier or {}).get("id", "all"), strategy,
-                     session_key if strategy == "weighted-round-robin" else None)
+                     state_tail)
         with _LOCK:
             if len(_SELECTOR_STATE) >= 512 and state_key not in _SELECTOR_STATE:
                 _SELECTOR_STATE.pop(next(iter(_SELECTOR_STATE)))

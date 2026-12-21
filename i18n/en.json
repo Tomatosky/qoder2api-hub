@@ -4,7 +4,7 @@
     "name": "English",
     "dir": "ltr",
     "order": 10,
-    "version": 29
+    "version": 31
   },
   "messages": {
     "国内版服务入口": "China service endpoint",
@@ -63,6 +63,8 @@
     "请输入面板访问密码": "Enter the panel password",
     "进入面板": "Open panel",
     "面板尚未设置密码。请在服务器终端执行下方命令，然后刷新本页。": "The panel is locked. Set a password from the server terminal, then reload this page.",
+    "旧版内置默认密码（admin）已停用：请在服务器终端设置新的自定义密码（至少 12 位），然后刷新本页。": "The old built-in default password (admin) has been disabled. Set a new custom password (at least 12 characters) in the server terminal, then reload this page.",
+    "(旧版默认密码已停用)": "(legacy default password disabled)",
     "(尚未设置)": "(Not configured)",
     "网关出口与调度": "Gateway Egress & Scheduling",
     "网关默认出口": "Default gateway egress",
@@ -757,7 +759,7 @@
     "移除该层": "Remove tier",
     "拖动调整层级；也可使用卡片菜单": "Drag to change tiers, or use the account menu",
     "中": "CN",
-    "静态预览，不含会话粘性": "Static preview; excludes session affinity",
+    "路由预览，不含会话粘性": "Routing preview; excludes session affinity",
     "账号操作": "Account actions",
     "权重": "Weight",
     "移到上一层": "Move to previous tier",
