@@ -2070,6 +2070,11 @@ def _fake_release(tag):
             "published_at": "2026-10-01T00:00:00Z", "name": "rel " + tag}
 
 
+# Offline fixture: do not depend on the runner's DNS for api.github.com (some
+# runners resolve it to a reserved address, which the SSRF guard correctly
+# rejects before the mocked urlopen is reached). The guard itself has its own tests.
+_orig_validate_u = P.validate_public_http_url
+P.validate_public_http_url = lambda url, allow_local=False: url
 P.urllib.request.urlopen = lambda req, timeout=None: _UpdResp(_fake_release("v9.9.9"))
 _up_new = P.check_for_update(force=True)
 P.urllib.request.urlopen = lambda req, timeout=None: _UpdResp(_fake_release("v" + P.VERSION))
@@ -2083,6 +2088,7 @@ def _boom(req, timeout=None):
 P.urllib.request.urlopen = _boom
 _up_err = P.check_for_update(force=True)
 P.urllib.request.urlopen = _orig_urlopen_u
+P.validate_public_http_url = _orig_validate_u
 check("check_for_update: 检测到更高版本 -> has_update",
       _up_new["ok"] and _up_new["has_update"] and _up_new["latest"] == "v9.9.9", _up_new)
 check("check_for_update: 同版本 -> 无更新", _up_same["ok"] and not _up_same["has_update"])
